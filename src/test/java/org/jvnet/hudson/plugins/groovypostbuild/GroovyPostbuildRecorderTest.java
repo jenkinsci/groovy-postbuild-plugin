@@ -41,14 +41,17 @@ import hudson.model.Computer;
 import hudson.model.FreeStyleBuild;
 import hudson.model.FreeStyleProject;
 import hudson.model.Item;
+import hudson.model.Job;
 import hudson.model.Result;
 import hudson.model.User;
 import hudson.util.VersionNumber;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import jenkins.security.QueueItemAuthenticatorConfiguration;
 import org.hamcrest.Matchers;
+import org.htmlunit.html.HtmlPage;
 import org.jenkinsci.plugins.scriptsecurity.sandbox.groovy.SecureGroovyScript;
 import org.jenkinsci.plugins.scriptsecurity.scripts.ScriptApproval;
 import org.junit.jupiter.api.BeforeEach;
@@ -565,7 +568,7 @@ class GroovyPostbuildRecorderTest {
 
         j.assertBuildStatusSuccess(p.scheduleBuild2(0));
 
-        assertThat(j.createWebClient().getPage(p).getVisibleText(), Matchers.containsString("some-badge-text"));
+        waitForJobPageText(p, "some-badge-text");
     }
 
     @Test
@@ -586,7 +589,11 @@ class GroovyPostbuildRecorderTest {
                         false // runForMatrixParent
                         ));
 
-        assertNull(j.createWebClient().getPage(p).getElementById("should-be-escaped"));
+        j.assertBuildStatusSuccess(p.scheduleBuild2(0));
+
+        // the escaped markup is rendered as literal text once the badges have loaded
+        HtmlPage page = waitForJobPageText(p, "should-be-escaped");
+        assertNull(page.getElementById("should-be-escaped"));
     }
 
     @Test
@@ -695,7 +702,7 @@ class GroovyPostbuildRecorderTest {
 
         j.assertBuildStatusSuccess(p.scheduleBuild2(0));
 
-        assertThat(j.createWebClient().getPage(p).getVisibleText(), Matchers.containsString("foobar"));
+        waitForJobPageText(p, "foobar");
     }
 
     @Test
@@ -709,7 +716,8 @@ class GroovyPostbuildRecorderTest {
         p.getPublishersList()
                 .add(new GroovyPostbuildRecorder(
                         new SecureGroovyScript(
-                                "manager.addHtmlBadge('<script id=\"should-be-untainted\">alert(\"exploit!\");</script>');",
+                                "manager.addHtmlBadge('<script id=\"should-be-untainted\">alert(\"exploit!\");</script>');"
+                                        + "manager.addShortText('badges-loaded');",
                                 true, // sandbox
                                 Collections.emptyList()),
                         2, // behavior
@@ -718,7 +726,29 @@ class GroovyPostbuildRecorderTest {
 
         j.assertBuildStatusSuccess(p.scheduleBuild2(0));
 
-        assertNull(j.createWebClient().getPage(p).getElementById("should-be-untainted"));
+        HtmlPage page = waitForJobPageText(p, "badges-loaded");
+        assertNull(page.getElementById("should-be-untainted"));
+    }
+
+    /**
+     * Loads the job page and waits for {@code text} to appear in it.
+     * Newer Jenkins versions render the builds list, and so the badges, with JavaScript after the page has loaded,
+     * so the text is not in the initial response.
+     * Reads the DOM's text content rather than {@link HtmlPage#getVisibleText()}, which computes CSS
+     * and can fail in HtmlUnit while scripts are still changing the page.
+     */
+    private HtmlPage waitForJobPageText(Job<?, ?> job, String text) throws Exception {
+        JenkinsRule.WebClient wc = j.createWebClient();
+        HtmlPage page = wc.getPage(job);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (!page.getDocumentElement().getTextContent().contains(text)) {
+            if (System.nanoTime() > deadline) {
+                fail("Timed out waiting for '" + text + "' on " + job.getUrl() + ":\n" + page.asXml());
+            }
+            wc.waitForBackgroundJavaScript(100);
+            Thread.sleep(100);
+        }
+        return page;
     }
 
     @Test
